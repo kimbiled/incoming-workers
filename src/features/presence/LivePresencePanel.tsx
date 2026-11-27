@@ -17,6 +17,12 @@ type PresenceGroup = {
   shifts: Presence[];
 };
 
+type PresenceEvent = {
+  type: 'arrival' | 'leave';
+  time: string;
+  row: Presence;
+};
+
 type SortKey = 'name' | 'role' | 'location' | 'arrival' | 'leave' | 'total';
 type SortState = {
   key: SortKey;
@@ -267,14 +273,88 @@ function groupPresenceRows(rows: Presence[], sort: SortState): PresenceGroup[] {
   const groups = [...map.values()]
     .map((group) => ({
       ...group,
-      shifts: [...group.shifts].sort(
-        (a, b) =>
-          new Date(a.uslp_DateBegin).valueOf() -
-          new Date(b.uslp_DateBegin).valueOf(),
-      ),
+      shifts: normalizePresenceShifts(group.shifts),
     }));
 
   return groups.sort((a, b) => compareGroups(a, b, sort));
+}
+
+function normalizePresenceShifts(rows: Presence[]) {
+  const events = rows
+    .flatMap(presenceRowToEvents)
+    .sort((a, b) => {
+      const timeDiff = new Date(a.time).valueOf() - new Date(b.time).valueOf();
+      if (timeDiff !== 0) return timeDiff;
+      return a.type === b.type ? 0 : a.type === 'arrival' ? -1 : 1;
+    });
+
+  const shifts: Presence[] = [];
+  let pendingArrival: PresenceEvent | null = null;
+
+  for (const event of events) {
+    if (event.type === 'arrival') {
+      pendingArrival = event;
+      continue;
+    }
+
+    if (!pendingArrival) continue;
+
+    shifts.push(makeShiftFromEvents(pendingArrival, event));
+    pendingArrival = null;
+  }
+
+  if (pendingArrival) {
+    shifts.push(makeOpenShiftFromArrival(pendingArrival));
+  }
+
+  return shifts;
+}
+
+function presenceRowToEvents(row: Presence): PresenceEvent[] {
+  const events: PresenceEvent[] = [];
+
+  if (isValidDate(row.uslp_DateBegin)) {
+    events.push({
+      type: 'arrival',
+      time: row.uslp_DateBegin,
+      row,
+    });
+  }
+
+  if (row.uslp_DateEnd && isValidDate(row.uslp_DateEnd)) {
+    events.push({
+      type: 'leave',
+      time: row.uslp_DateEnd,
+      row,
+    });
+  }
+
+  return events;
+}
+
+function makeShiftFromEvents(arrival: PresenceEvent, leave: PresenceEvent): Presence {
+  const base = isFaceIdRow(arrival.row) && !isFaceIdRow(leave.row) ? leave.row : arrival.row;
+
+  return {
+    ...base,
+    usr_ID: `${base.usr_ID}|${arrival.time}|${leave.time}`,
+    uslp_DateBegin: arrival.time,
+    uslp_DateEnd: leave.time,
+  };
+}
+
+function makeOpenShiftFromArrival(arrival: PresenceEvent): Presence {
+  return {
+    ...arrival.row,
+    usr_ID: `${arrival.row.usr_ID}|${arrival.time}|open`,
+    uslp_DateBegin: arrival.time,
+    uslp_DateEnd: null,
+  };
+}
+
+function isValidDate(value?: string | null) {
+  if (!value) return false;
+  return !Number.isNaN(new Date(value).valueOf());
 }
 
 function normalizeGroupPart(value?: string | null) {

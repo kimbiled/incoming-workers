@@ -9,6 +9,7 @@ import type {
   FaceIdMarkResult,
   FaceIdRecognition,
 } from '@/types/faceid';
+import { useGazeTracking } from './useGazeTracking';
 import type { Presence } from '@/types/presence';
 
 type ScanState = 'starting' | 'scanning' | 'pending' | 'marking' | 'success' | 'warning' | 'error';
@@ -20,13 +21,18 @@ type ScanBox = {
 };
 
 const SCAN_INTERVAL_MS = 800;
-const PENDING_MONITOR_INTERVAL_MS = 300;
-const MESSAGE_TIMEOUT_MS = 2600;
+const PENDING_MONITOR_INTERVAL_MS = 400;
+const MESSAGE_TIMEOUT_MS = 4000;
 const ABSENT_FRAMES_TO_RESET = 1;
 const MIN_PENDING_FACE_AREA = 0.035;
 const PENDING_LOCK_MS = 500;
 const CAPTURE_MAX_WIDTH = 640;
 const CAPTURE_JPEG_QUALITY = 0.68;
+const MOTION_SAMPLE_WIDTH = 64;
+const MOTION_SAMPLE_HEIGHT = 48;
+const MOTION_DIFF_THRESHOLD = 4.5;
+const FORCE_RECOGNIZE_MS = 5000;
+const PENDING_FORCE_RECOGNIZE_MS = 2500;
 
 export default function FaceIdKiosk({
   onMarked,
@@ -40,12 +46,16 @@ export default function FaceIdKiosk({
   deviceName?: string;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const { gaze, isAttentive, isLookingAway } = useGazeTracking(videoRef);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const scanningRef = useRef(false);
   const monitoringRef = useRef(false);
   const absentFramesRef = useRef(0);
   const pendingSinceRef = useRef(0);
   const pendingRef = useRef<FaceIdRecognition | null>(null);
+  const motionCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const motionSampleRef = useRef<Uint8ClampedArray | null>(null);
+  const lastRecognizeAtRef = useRef(0);
   const messageTimerRef = useRef<number | null>(null);
   const [state, setState] = useState<ScanState>('starting');
   const [pending, setPending] = useState<FaceIdRecognition | null>(null);
@@ -112,6 +122,15 @@ export default function FaceIdKiosk({
       void monitorPendingPerson();
     }, PENDING_MONITOR_INTERVAL_MS);
 
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state]);
+
+  useEffect(() => {
+    if (state !== 'pending' && state !== 'warning') return;
+    const timer = window.setInterval(() => {
+      if (isLookingAway()) resumeScanning();
+    }, 100);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state]);
@@ -192,7 +211,7 @@ export default function FaceIdKiosk({
   }
 
   async function scanFrame() {
-    if (scanningRef.current || state !== 'scanning') return;
+    if (scanningRef.current || state !== 'scanning' || !isAttentive()) return;
     const video = videoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas || video.readyState < 2) return;
@@ -204,10 +223,17 @@ export default function FaceIdKiosk({
       if (!ctx) return;
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
+      if (!shouldSendFrameToServer(canvas, FORCE_RECOGNIZE_MS)) {
+        return;
+      }
+
       const blob = await canvasToBlob(canvas);
+      lastRecognizeAtRef.current = Date.now();
       const recognition = await recognizeFace(blob);
       const nextBox = bboxToScanBox(recognition.bbox, video, canvas.width, canvas.height);
       setScanBox(nextBox);
+
+      if (!isAttentive()) return;
 
       if (recognition.recognized) {
         absentFramesRef.current = 0;
@@ -246,8 +272,14 @@ export default function FaceIdKiosk({
       if (!ctx) return;
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
+      if (!shouldSendFrameToServer(canvas, PENDING_FORCE_RECOGNIZE_MS)) {
+        return;
+      }
+
       const blob = await canvasToBlob(canvas);
+      lastRecognizeAtRef.current = Date.now();
       const recognition = await recognizeFace(blob);
+      if (pendingRef.current !== currentPending) return;
       const nextBox = bboxToScanBox(recognition.bbox, video, canvas.width, canvas.height);
       setScanBox(nextBox);
       const samePerson =
@@ -285,6 +317,7 @@ export default function FaceIdKiosk({
 
   async function mark(action: FaceIdMarkAction) {
     if (!pending || markingAction) return;
+    if (isLookingAway()) { resumeScanning(); return; }
 
     try {
       setMarkingAction(action);
@@ -366,12 +399,70 @@ export default function FaceIdKiosk({
     absentFramesRef.current = 0;
     pendingSinceRef.current = 0;
     pendingRef.current = null;
+    motionSampleRef.current = null;
+    lastRecognizeAtRef.current = 0;
     setPending(null);
     setSnapshotUrl(null);
     setMarkingAction(null);
     setState('scanning');
     setScanTone('scanning');
     setMessage('Сканирование лица...');
+  }
+
+  function shouldSendFrameToServer(canvas: HTMLCanvasElement, forceAfterMs: number) {
+    const now = Date.now();
+    const sample = sampleMotionFrame(canvas);
+    const previous = motionSampleRef.current;
+    motionSampleRef.current = sample;
+
+    if (!previous) return true;
+
+    if (now - lastRecognizeAtRef.current >= forceAfterMs) {
+      return true;
+    }
+
+    return averagePixelDiff(previous, sample) >= MOTION_DIFF_THRESHOLD;
+  }
+
+  function sampleMotionFrame(sourceCanvas: HTMLCanvasElement) {
+    const motionCanvas = getMotionCanvas();
+    const ctx = motionCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return new Uint8ClampedArray(0);
+
+    ctx.drawImage(sourceCanvas, 0, 0, MOTION_SAMPLE_WIDTH, MOTION_SAMPLE_HEIGHT);
+    const data = ctx.getImageData(0, 0, MOTION_SAMPLE_WIDTH, MOTION_SAMPLE_HEIGHT).data;
+    const sample = new Uint8ClampedArray(MOTION_SAMPLE_WIDTH * MOTION_SAMPLE_HEIGHT);
+
+    for (let index = 0, sampleIndex = 0; index < data.length; index += 4, sampleIndex += 1) {
+      sample[sampleIndex] = Math.round(
+        data[index] * 0.299 + data[index + 1] * 0.587 + data[index + 2] * 0.114,
+      );
+    }
+
+    return sample;
+  }
+
+  function getMotionCanvas() {
+    if (!motionCanvasRef.current) {
+      motionCanvasRef.current = document.createElement('canvas');
+      motionCanvasRef.current.width = MOTION_SAMPLE_WIDTH;
+      motionCanvasRef.current.height = MOTION_SAMPLE_HEIGHT;
+    }
+
+    return motionCanvasRef.current;
+  }
+
+  function averagePixelDiff(left: Uint8ClampedArray, right: Uint8ClampedArray) {
+    if (left.length !== right.length || left.length === 0) {
+      return Number.POSITIVE_INFINITY;
+    }
+
+    let total = 0;
+    for (let index = 0; index < left.length; index += 1) {
+      total += Math.abs(left[index] - right[index]);
+    }
+
+    return total / left.length;
   }
 
   function canAutoClosePending() {
@@ -393,6 +484,11 @@ export default function FaceIdKiosk({
       <div className="relative min-h-[360px] bg-gray-950 sm:aspect-video sm:min-h-0 portrait:aspect-auto portrait:min-h-[50vh]">
         <video ref={videoRef} className="h-full w-full object-cover" muted playsInline />
         <canvas ref={canvasRef} className="hidden" />
+        <svg className="pointer-events-none absolute inset-0 h-full w-full" viewBox={`0 0 ${videoRef.current?.videoWidth || 1280} ${videoRef.current?.videoHeight || 720}`} preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+          {gaze.pupils.map((point, index) => (
+            <circle key={index} cx={point.x * (videoRef.current?.videoWidth || 1280)} cy={point.y * (videoRef.current?.videoHeight || 720)} r="5" fill="none" stroke={gaze.looking ? '#34d399' : '#fbbf24'} strokeWidth="2" />
+          ))}
+        </svg>
 
         {pending ? (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-3 sm:p-4">

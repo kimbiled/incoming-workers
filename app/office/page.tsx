@@ -1,11 +1,11 @@
 "use client";
-import dayjs from "dayjs";
 import React, { useMemo, useState } from "react";
 import LivePresencePanel from "@/features/presence/LivePresencePanel";
 import HeaderBar from "@/components/HeaderBar";
+import { getOperationalDay } from "@/lib/operationalDate";
 
 export default function FarhiPage() {
-  const [date, setDate] = useState(() => dayjs());
+  const [date, setDate] = useState(() => getOperationalDay());
   const [pollMs] = useState(
     Number(process.env.NEXT_PUBLIC_DEFAULT_POLL_MS ?? 15000)
   );
